@@ -17,6 +17,7 @@
 #include "MLX90640_I2C_Driver.h"
 #include "MLX90640_API.h"
 #include <math.h>
+#include <Arduino.h>
 
 void ExtractVDDParameters(uint16_t *eeData, paramsMLX90640 *mlx90640);
 void ExtractPTATParameters(uint16_t *eeData, paramsMLX90640 *mlx90640);
@@ -49,6 +50,7 @@ int MLX90640_GetFrameData(uint8_t slaveAddr, uint16_t *frameData)
     int error = 1;
     uint8_t cnt = 0;
     
+    const uint32_t waitStarted = millis();
     dataReady = 0;
     while(dataReady == 0)
     {
@@ -58,6 +60,10 @@ int MLX90640_GetFrameData(uint8_t slaveAddr, uint16_t *frameData)
             return error;
         }    
         dataReady = statusRegister & 0x0008;
+        if (dataReady == 0) {
+            if (millis() - waitStarted >= 350) return -9;
+            delay(1);
+        }
     }       
         
     while(dataReady != 0 && cnt < 5)

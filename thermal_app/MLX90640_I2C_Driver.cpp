@@ -44,24 +44,22 @@ int MLX90640_I2CRead(uint8_t _deviceAddress, unsigned int startAddress, unsigned
     Wire.write(startAddress & 0xFF); //LSB
     if (Wire.endTransmission(false) != 0) //Do not release bus
     {
-      Serial.println("No ack read");
-      return (0); //Sensor did not ACK
+      return -1; //Sensor did not ACK
     }
 
     uint16_t numberOfBytesToRead = bytesRemaining;
     if (numberOfBytesToRead > I2C_BUFFER_LENGTH) numberOfBytesToRead = I2C_BUFFER_LENGTH;
 
-    Wire.requestFrom((uint8_t)_deviceAddress, (uint8_t)numberOfBytesToRead);
-    if (Wire.available())
-    {
-      for (uint16_t x = 0 ; x < numberOfBytesToRead / 2; x++)
-      {
-        //Store data into array
-        data[dataSpot] = Wire.read() << 8; //MSB
-        data[dataSpot] |= Wire.read(); //LSB
-
-        dataSpot++;
-      }
+    if (Wire.requestFrom(static_cast<uint8_t>(_deviceAddress),
+                         static_cast<size_t>(numberOfBytesToRead)) != numberOfBytesToRead) {
+      while (Wire.available()) Wire.read();
+      return -1;
+    }
+    for (uint16_t x = 0; x < numberOfBytesToRead / 2; x++) {
+      const int high = Wire.read();
+      const int low = Wire.read();
+      if (high < 0 || low < 0) return -1;
+      data[dataSpot++] = static_cast<uint16_t>((high << 8) | low);
     }
 
     bytesRemaining -= numberOfBytesToRead;
@@ -92,12 +90,11 @@ int MLX90640_I2CWrite(uint8_t _deviceAddress, unsigned int writeAddress, uint16_
   if (Wire.endTransmission() != 0)
   {
     //Sensor did not ACK
-    Serial.println("Error: Sensor did not ack");
     return (-1);
   }
 
   uint16_t dataCheck;
-  MLX90640_I2CRead(_deviceAddress, writeAddress, 1, &dataCheck);
+  if (MLX90640_I2CRead(_deviceAddress, writeAddress, 1, &dataCheck) != 0) return -1;
   if (dataCheck != data)
   {
     //Serial.println("The write request didn't stick");

@@ -11,6 +11,9 @@
 #include <SPI.h>
 #include <Wire.h>
 #include <EEPROM.h>
+#include <atomic>
+#include "pico/mutex.h"
+#include "ThermalFrame.h"
 
 #include "pico/stdlib.h"
 #include "hardware/rtc.h"
@@ -92,12 +95,19 @@ bool buttonState1 = 1;
 bool buttonState2 = 1;  
 
 const byte MLX90640_address = 0x33;
-static float mlx90640To[768];              // 从MLX90640读取的温度数据
-static int mlx90640To_buffer[768];       // 缓存区域，复制MLX90640读取的温度数据并用于绘制热力图
-static float mlx90640To_send_buffer[768];  // 缓存区域，复制MLX90640读取的温度数据，用于发送到上位机
-static uint8_t* mlx90640To_Serial_buffer = (uint8_t*)mlx90640To_send_buffer;  
+static int mlx90640To_buffer[768];
+static ThermalFrame currentTemperature;
+static ThermalFrame displayTemperature;
+static bool temperaturePublished = false;
+auto_init_mutex(temperatureMutex);
 
-
+static bool readTemperature(ThermalFrame& result) {
+   mutex_enter_blocking(&temperatureMutex);
+   bool valid = temperaturePublished;
+   if (valid) result = currentTemperature;
+   mutex_exit(&temperatureMutex);
+   return valid && millis() - result.capturedAt < 1500;
+}
 
 paramsMLX90640 mlx90640;
 
@@ -116,13 +126,10 @@ int max_x, max_y, min_x, min_y;
 
 float bat_v;
 
-bool lock = false;  // 简单的锁，防止拷贝温度数据的时候对内存的访问冲突
-bool serial_cp_lock = false;  // 简单的锁，防止拷贝温度数据的时候对内存的访问冲突
 bool touch_updated = false;
-bool mlx_is_connected = false;
 
-bool power_on = true;  // 是否开机
-bool freeze = false;  // 暂停画面
+std::atomic<bool> power_on{true};  // 是否开机
+std::atomic<bool> freeze{false};  // 暂停画面
 bool show_local_temp_flag = true;  // 是否显示点测温
 bool clear_local_temp = false;     // 点测温清除
 
@@ -213,7 +220,9 @@ void draw_cross(int x, int y, int len){
 // 点测温功能
 void show_local_temp(int x, int y){
    draw_cross(x, y, 10);
-   float temp_xy = mlx90640To[(24 - y / _SCALE) * 32 + (x / _SCALE)];
+   const int row = constrain(23 - y / _SCALE, 0, 23);
+   const int column = constrain(x / _SCALE, 0, 31);
+   float temp_xy = displayTemperature.pixels[row * 32 + column];
    int shift_x, shift_y;
    if (x<140){shift_x=10;} else {shift_x=-40;}
    if (y<120){shift_y=10;} else {shift_y=-10;}
@@ -338,116 +347,83 @@ void draw_heat_image(bool re_mapcolor=true){
 
 #endif
 
-int status;
-uint16_t eeMLX90640[832];
-int mlx_setup(){
+static bool configureSensor() {
+   Wire.setClock(400000);
+   Wire.setTimeout(35, true);
+   if (!isConnected()) return false;
+   uint16_t calibration[832];
+   if (MLX90640_DumpEE(MLX90640_address, calibration) != 0
+         || MLX90640_ExtractParameters(calibration, &mlx90640) != 0) return false;
+   return MLX90640_SetRefreshRate(MLX90640_address, 0x05) == 0;
+}
+
+static bool captureTemperature(ThermalFrame& frame) {
+   for (float& value : frame.pixels) value = NAN;
+   unsigned subpages = 0;
+   for (int attempt = 0; attempt < 4 && subpages != 3; ++attempt) {
+      uint16_t sensorFrame[834];
+      const int page = MLX90640_GetFrameData(MLX90640_address, sensorFrame);
+      if (page < 0 || page > 1) return false;
+      const float ambient = MLX90640_GetTa(sensorFrame, &mlx90640);
+      if (!std::isfinite(ambient)) return false;
+      MLX90640_CalculateTo(sensorFrame, &mlx90640, 0.95f, ambient - TA_SHIFT, frame.pixels);
+      subpages |= 1u << page;
+   }
+   if (subpages != 3) return false;
+
+   const int mode = mlx90640.calibrationModeEE == 0 ? 0 : 1;
+   MLX90640_BadPixelsCorrection(mlx90640.brokenPixels, frame.pixels, mode, &mlx90640);
+   MLX90640_BadPixelsCorrection(mlx90640.outlierPixels, frame.pixels, mode, &mlx90640);
+   if (!hasValidTemperatures(frame)) return false;
+#if defined(KALMAN)
+   for (size_t i = 0; i < ThermalFrame::pixelCount; ++i) {
+      frame.pixels[i] = KalmanFilter(&kfpVar3Array[i], frame.pixels[i]);
+   }
+#endif
+   summarizeTemperatures(frame);
+   frame.capturedAt = millis();
+   return true;
+}
+
+void task_mlx(void*) {
    pinMode(MLX_VDD, OUTPUT);
-   digitalWrite(MLX_VDD, LOW);
    Wire.setSDA(MLX_SDA);
    Wire.setSCL(MLX_SCL);
-   Wire.begin(); 
-   vTaskDelay(500);
-   Wire.setClock(800000); //Increase I2C clock speed to 800kHz
-   Serial1.println("MLX90640 IR Array Example");
-   mlx_is_connected = isConnected();
-   if (mlx_is_connected == false){
-      // while(!isConnected()){
-         Serial1.println("MLX90640 not detected at default I2C address. Please check wiring.");
-      // }
-      return 1;
-   }
-   Serial1.println("MLX90640 online!");
-   status = MLX90640_DumpEE(MLX90640_address, eeMLX90640);
-   if (status != 0)
-      Serial1.println("Failed to load system parameters");
-
-   status = MLX90640_ExtractParameters(eeMLX90640, &mlx90640);
-   if (status != 0)
-   {
-      Serial1.println("Parameter extraction failed");
-      Serial1.print(" status = ");
-      Serial1.println(status);
-   }
-   MLX90640_SetRefreshRate(MLX90640_address, 0x04); //Set rate to 4Hz effective - Works
-   // MLX90640_I2CWrite(0x33, 0x800D, 6401);    // writes the value 1901 (HEX) = 6401 (DEC) in the register at position 0x800D to enable reading out the temperatures!!!
-   MLX90640_SetRefreshRate(MLX90640_address, 0x05); //Set rate to 8Hz effective - Works at 800kHz
-   return 0;
-}
-
-uint16_t count_retry = 0;
-void mlx_loop(){
-   if(!mlx_is_connected && count_retry < 10){
-      mlx_setup();
-      count_retry++;
-   }
-   if (!freeze && mlx_is_connected==true){ // 如果画面被暂停会跳过这个热成像图的刷新
-      lock = true;
-      for (byte x = 0 ; x < 2 ; x++){
-         uint16_t mlx90640Frame[834];
-         int status = MLX90640_GetFrameData(MLX90640_address, mlx90640Frame);
-      
-         if (status < 0){
-            Serial1.print("GetFrame Error: ");
-            Serial1.println(status);
-            }
-         float vdd = MLX90640_GetVdd(mlx90640Frame, &mlx90640);
-         float Ta = MLX90640_GetTa(mlx90640Frame, &mlx90640);
-         float tr = Ta - TA_SHIFT; //Reflected temperature based on the sensor ambient temperature
-         float emissivity = 0.95;
-         MLX90640_CalculateTo(mlx90640Frame, &mlx90640, emissivity, tr, mlx90640To);
-      }
-
-      // mlx90640To[229] = 0.5 * (mlx90640To[228] + mlx90640To[230]);    // eliminate the error-pixels
-      // mlx90640To[428] = 0.5 * (mlx90640To[427] + mlx90640To[429]);    // eliminate the error-pixels
-      
-      T_min = mlx90640To[0];
-      T_max = mlx90640To[0];
-      T_avg = mlx90640To[0];
-      for (int i = 1; i < 768; i++){
-         if((mlx90640To[i] > -41) && (mlx90640To[i] < 301))
-            {
-               if(mlx90640To[i] < T_min)
-                  {
-                  T_min = mlx90640To[i];
-                  }
-
-               if(mlx90640To[i] > T_max)
-                  {
-                  T_max = mlx90640To[i];
-                  max_x = i / 32;
-                  max_y = i % 32;
-                  }
-            #if defined(KALMAN)
-            mlx90640To[i] = KalmanFilter(&kfpVar3Array[i], mlx90640To[i]);
-            #endif
-            }
-         else if(i > 0){
-               mlx90640To[i] = mlx90640To[i-1];
-            }
-         else{
-                mlx90640To[i] = mlx90640To[i+1];
-            }
-            T_avg = T_avg + mlx90640To[i];
+   bool restartSensor = true;
+   unsigned failures = 0;
+   static ThermalFrame pending;
+   while (power_on) {
+      if (restartSensor) {
+         Wire.end();
+         digitalWrite(MLX_VDD, HIGH);
+         vTaskDelay(pdMS_TO_TICKS(50));
+         digitalWrite(MLX_VDD, LOW);
+         vTaskDelay(pdMS_TO_TICKS(500));
+         Wire.begin();
+         if (!configureSensor()) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
          }
-      T_avg = T_avg / 768;
-      #if defined(KALMAN)
-      T_avg = KalmanFilter(&kfpVar1, T_avg);
-      T_max = KalmanFilter(&kfpVar2, T_max);
-      T_min = KalmanFilter(&kfpVar3, T_min);
-      #endif
-      lock = false;
+#if defined(KALMAN)
+         KalmanArrayInit();
+#endif
+         failures = 0;
+         restartSensor = false;
+      }
+      if (!freeze) {
+         if (captureTemperature(pending)) {
+            mutex_enter_blocking(&temperatureMutex);
+            currentTemperature = pending;
+            temperaturePublished = true;
+            mutex_exit(&temperatureMutex);
+            failures = 0;
+         } else if (++failures >= 3) {
+            restartSensor = true;
+         }
+      }
+      vTaskDelay(pdMS_TO_TICKS(10));
    }
-}
-
-// 热成像读取多任务
-void task_mlx(void * ptr){
-   mlx_setup();
-   // MLX主循环
-   for(;power_on==true;){
-      mlx_loop();
-      vTaskDelay(10);
-   }
-   vTaskDelete(NULL); 
+   vTaskDelete(NULL);
 }
 
 // 关机
@@ -525,32 +501,39 @@ void screen_setup(){
    tft.printf("ms     ");
 }
 void screen_loop(){
-   if (!freeze){ // 如果画面被暂停会跳过这个热成像图的刷新
-   // 只有画面更新才会绘制一张热成像图
-   dt = millis();
-   while(lock && power_on){
-      // 阻塞画面
-      vTaskDelay(1);
+   static bool screenHasFrame = false;
+   if (!freeze) {
+      if (!readTemperature(displayTemperature)) {
+         if (screenHasFrame) tft.fillScreen(TFT_BLACK);
+         screenHasFrame = false;
+         tft.setRotation(SCREEN_ROTATION);
+         tft.setTextColor(TFT_WHITE, TFT_BLACK);
+         tft.setCursor(15, 110);
+         tft.print("Waiting for thermal sensor");
+         vTaskDelay(pdMS_TO_TICKS(20));
+         return;
+      }
+      if (!screenHasFrame) tft.fillScreen(TFT_BLACK);
+      screenHasFrame = true;
+      T_max = displayTemperature.maximum;
+      T_min = displayTemperature.minimum;
+      T_avg = displayTemperature.average;
+      dt = millis();
+      for (size_t i = 0; i < ThermalFrame::pixelCount; ++i) {
+         mlx90640To_buffer[i] = plotTemperature(displayTemperature.pixels[i], displayTemperature);
+      }
+      draw_heat_image();
+      dt = millis() - dt;
+   } else if (!screenHasFrame) {
+      vTaskDelay(pdMS_TO_TICKS(20));
+      return;
    }
-   for (int i = 0; i < 768; i++) {
-      // mlx90640To_buffer[i] = mlx90640To[i];
-      mlx90640To_buffer[i] = (int)(180.0 * (mlx90640To[i] - T_min) / (T_max - T_min));
-   }  // 拷贝温度信息
-   draw_heat_image();
-   dt = millis() - dt;
-   }else{dt = 0;}
-
-   tft.setRotation(SCREEN_ROTATION);
    if (test_points[0][0]==0 && test_points[0][1]==0 ){}else{show_local_temp(test_points[0][0], test_points[0][1]);}
    if (clear_local_temp==true) {draw_heat_image(false); clear_local_temp=false;}
 
    tft.setRotation(SCREEN_ROTATION);
    tft.setTextColor(TFT_WHITE, TFT_BLACK); 
    tft.setTextSize(0);
-   if (!mlx_is_connected){
-      tft.setCursor(25, 110);
-      tft.printf("MLX90640 not detected at default I2C address. Please check wiring.");
-   }
    tft.setCursor(25, 220);
    tft.printf("max: %.2f  ", T_max);
    tft.setCursor(25, 230);
@@ -577,43 +560,37 @@ void task_screen_draw(void * ptr){
    vTaskDelete(NULL);
 }
 
-// 通过串口传输单个浮点数据
-void send_float_as_uint8(float f, uint8_t *buf) {
-   memcpy(buf, &f, sizeof(float));
-   Serial.write(buf, sizeof(float));
-}
-
-// 通过串口把整个温度数据矩阵传输
-void send_to_serial() {
-   // memcpy(mlx90640To_Serial_buffer, mlx90640To_send_buffer, 768 * sizeof(float));
-   Serial.write(mlx90640To_Serial_buffer, 768 * sizeof(float));
-}
-
-void task_serial_communicate(void * ptr){
-   vTaskDelay(3000);
-   uint8_t send_buf[4];
-
-   for(;power_on==true;){
-      // 拷贝温度信息
-      while (lock == true) {vTaskDelay(1);}
-      memcpy(mlx90640To_send_buffer, mlx90640To, 768 * sizeof(float));
-      // for (int i = 0; i < 768; i++) {mlx90640To_send_buffer[i] = mlx90640To[i];} 
-      Serial.print("BEGIN");
-      send_float_as_uint8(T_max, send_buf);
-      send_float_as_uint8(T_min, send_buf);
-      send_float_as_uint8(T_avg, send_buf);
-      // for (int i = 0; i < 768; i++){
-      //    send_float_as_uint8(mlx90640To_send_buffer[i], send_buf);
-      //    if(i % 5==0){vTaskDelay(1);}
-      // }
-      send_to_serial();
-      Serial.print("END");
-      vTaskDelay(30);
+static void sendTemperature() {
+   static ThermalFrame frame;
+   static uint8_t packet[3092];
+   static_assert(sizeof(float) == 4, "USB protocol requires Float32");
+   static size_t offset = sizeof(packet);
+   static uint32_t sentFrame = 0;
+   static bool hasSent = false;
+   if (!Serial) {
+      offset = sizeof(packet);
+      hasSent = false;
+      return;
    }
-   vTaskDelete(NULL);
+   if (offset == sizeof(packet)) {
+      if (!readTemperature(frame) || (hasSent && frame.capturedAt == sentFrame)) return;
+      memcpy(packet, "BEGIN", 5);
+      const float summary[] = {frame.maximum, frame.minimum, frame.average};
+      memcpy(packet + 5, summary, sizeof(summary));
+      memcpy(packet + 5 + sizeof(summary), frame.pixels, sizeof(frame.pixels));
+      memcpy(packet + sizeof(packet) - 3, "END", 3);
+      offset = 0;
+      sentFrame = frame.capturedAt;
+      hasSent = true;
+   }
+   const int available = Serial.availableForWrite();
+   if (available > 0) {
+      const size_t remaining = sizeof(packet) - offset;
+      const size_t chunk = remaining < static_cast<size_t>(available)
+         ? remaining : static_cast<size_t>(available);
+      offset += Serial.write(packet + offset, chunk);
+   }
 }
-
-
 
 void setup1(void)
  {
@@ -629,11 +606,7 @@ void setup1(void)
    Serial1.begin(115200);
    Serial1.println("RP2040 is starting...");
    #endif
-   #if defined(KALMAN)
-   KalmanArrayInit();
-   #endif
    touch.begin();
-//  mlx_setup();
    // 按钮启用
    pinMode(SCREEN_BL_PIN, OUTPUT);
    digitalWrite(SCREEN_BL_PIN, LOW);
@@ -658,10 +631,8 @@ void setup(void)
 {
    pinMode(buttonPin1, INPUT_PULLUP);
    pinMode(BAT_ADC, INPUT);
-   // mlx_setup();
    xTaskCreate(task_mlx, "MLX_FLASHING", 1024 * 4, NULL, 1, NULL);
    delay(1000);
-   uint8_t send_buf[4];
    unsigned long btn1_pushed_start_time =  0;
    unsigned long btn2_pushed_start_time =  0;
    bool btn2_pushed = false;
@@ -725,16 +696,8 @@ void setup(void)
       buttonState1 = BOOTSEL;
       buttonState2 = digitalRead(buttonPin1);
    
-      while (lock == true) {vTaskDelay(1);}
-      memcpy(mlx90640To_send_buffer, mlx90640To, 768 * sizeof(float));
-      // for (int i = 0; i < 768; i++) {mlx90640To_send_buffer[i] = mlx90640To[i];} 
-      Serial.print("BEGIN");
-      send_float_as_uint8(T_max, send_buf);
-      send_float_as_uint8(T_min, send_buf);
-      send_float_as_uint8(T_avg, send_buf);
-      send_to_serial();
-      Serial.print("END");
-   //   vTaskDelay(30);
+      sendTemperature();
+      vTaskDelay(pdMS_TO_TICKS(1));
 
       if(xStartTime + xWait > xTaskGetTickCount()){
       adc_value = analogRead(BAT_ADC);
