@@ -18,6 +18,7 @@
 #include "MLX90640_API.h"
 #include <math.h>
 #include <Arduino.h>
+#include "MLX90640_FrameConfig.h"
 
 void ExtractVDDParameters(uint16_t *eeData, paramsMLX90640 *mlx90640);
 void ExtractPTATParameters(uint16_t *eeData, paramsMLX90640 *mlx90640);
@@ -44,66 +45,38 @@ int MLX90640_DumpEE(uint8_t slaveAddr, uint16_t *eeData)
 
 int MLX90640_GetFrameData(uint8_t slaveAddr, uint16_t *frameData)
 {
-    uint16_t dataReady = 1;
-    uint16_t controlRegister1;
-    uint16_t statusRegister;
-    int error = 1;
-    uint8_t cnt = 0;
-    
+    using namespace mlxFrameConfig;
     const uint32_t waitStarted = millis();
-    dataReady = 0;
-    while(dataReady == 0)
-    {
-        error = MLX90640_I2CRead(slaveAddr, 0x8000, 1, &statusRegister);
-        if(error != 0)
-        {
-            return error;
-        }    
-        dataReady = statusRegister & 0x0008;
-        if (dataReady == 0) {
-            if (millis() - waitStarted >= 350) return -9;
-            delay(1);
-        }
-    }       
-        
-    while(dataReady != 0 && cnt < 5)
-    { 
-        error = MLX90640_I2CWrite(slaveAddr, 0x8000, 0x0030);
-        if(error == -1)
-        {
-            return error;
-        }
-            
-        error = MLX90640_I2CRead(slaveAddr, 0x0400, 832, frameData); 
-        if(error != 0)
-        {
-            return error;
-        }
-                   
-        error = MLX90640_I2CRead(slaveAddr, 0x8000, 1, &statusRegister);
-        if(error != 0)
-        {
-            return error;
-        }    
-        dataReady = statusRegister & 0x0008;
-        cnt = cnt + 1;
+    uint16_t status;
+    int error;
+    do {
+        error = MLX90640_I2CRead(slaveAddr, statusRegister, 1, &status);
+        if (error != 0) return error;
+        if (status & dataReady) break;
+        if (millis() - waitStarted >= readyTimeoutMs) return -9;
+        delay(1);
+    } while (true);
+
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const uint16_t page = status & 1u;
+        error = MLX90640_I2CWrite(slaveAddr, statusRegister, 0x0030);
+        // The status register can change between writing it and reading it back.
+        if (error == -1) return error;
+        error = MLX90640_I2CRead(slaveAddr, ramStart, 832, frameData);
+        if (error != 0) return error;
+        error = MLX90640_I2CRead(slaveAddr, statusRegister, 1, &status);
+        if (error != 0) return error;
+        if (status & dataReady) continue; // RAM was updated during the read.
+        if ((status & 1u) != page) return -8;
+
+        uint16_t control;
+        error = MLX90640_I2CRead(slaveAddr, controlRegister, 1, &control);
+        if (error != 0) return error;
+        frameData[832] = control;
+        frameData[833] = page;
+        return page;
     }
-    
-    if(cnt > 4)
-    {
-        return -8;
-    }    
-    
-    error = MLX90640_I2CRead(slaveAddr, 0x800D, 1, &controlRegister1);
-    frameData[832] = controlRegister1;
-    frameData[833] = statusRegister & 0x0001;
-    
-    if(error != 0)
-    {
-        return error;
-    }
-    
-    return frameData[833];    
+    return -8;
 }
 
 int MLX90640_ExtractParameters(uint16_t *eeData, paramsMLX90640 *mlx90640)

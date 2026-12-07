@@ -15,6 +15,7 @@
 #include "pico/mutex.h"
 #include "ThermalFrame.h"
 #include "SensorDiagnostic.h"
+#include "MLX90640_FrameConfig.h"
 
 #include "pico/stdlib.h"
 #include "hardware/rtc.h"
@@ -346,16 +347,23 @@ static bool configureSensor() {
    if (result != 0) return sensorFailure(SensorStage::ReadCalibration, result);
    result = MLX90640_ExtractParameters(calibration, &mlx90640);
    if (result != 0) return sensorFailure(SensorStage::InvalidCalibration, result);
-   result = MLX90640_SetRefreshRate(MLX90640_address, 0x05);
+   uint16_t control;
+   result = MLX90640_I2CRead(MLX90640_address, mlxFrameConfig::controlRegister, 1, &control);
+   if (result == 0) {
+      result = MLX90640_I2CWrite(MLX90640_address, mlxFrameConfig::controlRegister,
+                                mlxFrameConfig::alternatingChess(control));
+   }
    return result == 0 || sensorFailure(SensorStage::SetRate, result);
 }
 
 static bool captureTemperature(ThermalFrame& frame) {
    for (float& value : frame.pixels) value = NAN;
    unsigned subpages = 0;
-   for (int attempt = 0; attempt < 4 && subpages != 3; ++attempt) {
+   const uint32_t started = millis();
+   for (int attempt = 0; attempt < 6 && subpages != 3 && millis() - started < 1200; ++attempt) {
       uint16_t sensorFrame[834];
       const int page = MLX90640_GetFrameData(MLX90640_address, sensorFrame);
+      if (page == -9 && subpages != 0) continue; // Keep the first half during a bounded wait.
       if (page < 0 || page > 1) return sensorFailure(SensorStage::ReadFrame, page);
       const float ambient = MLX90640_GetTa(sensorFrame, &mlx90640);
       if (!std::isfinite(ambient)) return sensorFailure(SensorStage::Ambient);

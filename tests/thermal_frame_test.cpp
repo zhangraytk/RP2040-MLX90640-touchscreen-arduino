@@ -1,9 +1,16 @@
 #include "../thermal_app/ThermalFrame.h"
+#include "../thermal_app/MLX90640_FrameConfig.h"
 
 #include <cassert>
 #include <limits>
 
 int main() {
+    static_assert(mlxFrameConfig::alternatingChess(0x1901) == 0x1981);
+    const uint16_t alternate = mlxFrameConfig::alternatingChess(0xffff);
+    assert((alternate & 0x007d) == 0x0001);
+    assert((alternate & 0x0380) == 0x0180);
+    assert((alternate & 0x1000) != 0);
+    assert((alternate & 0xec02) == 0xec02);
     assert(displayedPixelIndex(0, 0, 9) == 23 * 32);
     assert(displayedPixelIndex(287, 0, 9) == 23 * 32 + 31);
     assert(displayedPixelIndex(0, 215, 9) == 0);
