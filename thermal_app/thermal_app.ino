@@ -371,9 +371,8 @@ static bool captureTemperature(ThermalFrame& frame) {
    }
    if (subpages != 3) return false;
 
-   const int mode = mlx90640.calibrationModeEE == 0 ? 0 : 1;
-   MLX90640_BadPixelsCorrection(mlx90640.brokenPixels, frame.pixels, mode, &mlx90640);
-   MLX90640_BadPixelsCorrection(mlx90640.outlierPixels, frame.pixels, mode, &mlx90640);
+   repairCalibratedBadPixels(frame, mlx90640.brokenPixels);
+   repairCalibratedBadPixels(frame, mlx90640.outlierPixels);
    if (!hasValidTemperatures(frame)) return false;
 #if defined(KALMAN)
    for (size_t i = 0; i < ThermalFrame::pixelCount; ++i) {

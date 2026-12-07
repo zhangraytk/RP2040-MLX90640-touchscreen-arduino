@@ -13,6 +13,10 @@ int main() {
 
     frame.pixels[0] = std::numeric_limits<float>::infinity();
     assert(!hasValidTemperatures(frame));
+    const uint16_t marked[] = {0, 0xffff, 0xffff, 0xffff, 0xffff};
+    repairCalibratedBadPixels(frame, marked);
+    assert(hasValidTemperatures(frame));
+    assert(frame.pixels[0] == 20);
     frame.pixels[0] = 19;
     frame.pixels[1] = std::numeric_limits<float>::quiet_NaN();
     assert(!hasValidTemperatures(frame));

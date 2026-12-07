@@ -5,7 +5,9 @@
 #include <cstdint>
 
 struct ThermalFrame {
-    static constexpr std::size_t pixelCount = 32 * 24;
+    static constexpr std::size_t width = 32;
+    static constexpr std::size_t height = 24;
+    static constexpr std::size_t pixelCount = width * height;
     float pixels[pixelCount];
     float maximum;
     float minimum;
@@ -13,9 +15,36 @@ struct ThermalFrame {
     uint32_t capturedAt;
 };
 
+inline bool isValidTemperature(float value) {
+    return std::isfinite(value) && value >= -40.0f && value <= 300.0f;
+}
+
+inline void repairCalibratedBadPixels(ThermalFrame& frame, const uint16_t (&marked)[5]) {
+    for (uint16_t pixel : marked) {
+        if (pixel >= ThermalFrame::pixelCount) break;
+        const int x = pixel % ThermalFrame::width;
+        const int y = pixel / ThermalFrame::width;
+        constexpr int offsets[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+        float total = 0;
+        int count = 0;
+        for (const auto& offset : offsets) {
+            const int nx = x + offset[0];
+            const int ny = y + offset[1];
+            if (nx < 0 || nx >= static_cast<int>(ThermalFrame::width)
+                    || ny < 0 || ny >= static_cast<int>(ThermalFrame::height)) continue;
+            const float neighbor = frame.pixels[ny * ThermalFrame::width + nx];
+            if (isValidTemperature(neighbor)) {
+                total += neighbor;
+                ++count;
+            }
+        }
+        if (count > 0) frame.pixels[pixel] = total / count;
+    }
+}
+
 inline bool hasValidTemperatures(const ThermalFrame& frame) {
     for (float value : frame.pixels) {
-        if (!std::isfinite(value) || value < -40.0f || value > 300.0f) return false;
+        if (!isValidTemperature(value)) return false;
     }
     return true;
 }
