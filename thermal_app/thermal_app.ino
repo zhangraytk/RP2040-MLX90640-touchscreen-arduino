@@ -14,6 +14,7 @@
 #include <atomic>
 #include "pico/mutex.h"
 #include "ThermalFrame.h"
+#include "SensorDiagnostic.h"
 
 #include "pico/stdlib.h"
 #include "hardware/rtc.h"
@@ -100,11 +101,6 @@ static ThermalFrame currentTemperature;
 static ThermalFrame displayTemperature;
 static bool temperaturePublished = false;
 
-enum class SensorStage : int {
-   Ready, Starting, NoAck, ReadCalibration, InvalidCalibration, SetRate,
-   ReadFrame, Ambient, Subpages, InvalidPixels
-};
-
 static std::atomic<int> sensorStatus{static_cast<int>(SensorStage::Starting)};
 static std::atomic<int> sensorDetail{0};
 
@@ -114,21 +110,6 @@ static bool sensorFailure(SensorStage stage, int detail = 0) {
    return false;
 }
 
-static const char* sensorStageLabel(SensorStage stage) {
-   switch (stage) {
-      case SensorStage::Ready: return "OK";
-      case SensorStage::Starting: return "Starting";
-      case SensorStage::NoAck: return "I2C 0x33 no reply";
-      case SensorStage::ReadCalibration: return "EEPROM read";
-      case SensorStage::InvalidCalibration: return "EEPROM calibration";
-      case SensorStage::SetRate: return "Sensor refresh rate";
-      case SensorStage::ReadFrame: return "Sensor frame read";
-      case SensorStage::Ambient: return "Invalid ambient data";
-      case SensorStage::Subpages: return "Missing subpage mask";
-      case SensorStage::InvalidPixels: return "Invalid sensor pixels";
-   }
-   return "Unknown";
-}
 auto_init_mutex(temperatureMutex);
 
 static bool readTemperature(ThermalFrame& result) {
