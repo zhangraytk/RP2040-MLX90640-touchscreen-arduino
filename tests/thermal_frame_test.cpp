@@ -4,6 +4,13 @@
 #include <limits>
 
 int main() {
+    assert(displayedPixelIndex(0, 0, 9) == 23 * 32);
+    assert(displayedPixelIndex(287, 0, 9) == 23 * 32 + 31);
+    assert(displayedPixelIndex(0, 215, 9) == 0);
+    assert(displayedPixelIndex(287, 215, 9) == 31);
+    assert(displayedPixelIndex(140, 108, 9) == 11 * 32 + 15);
+    assert(displayedPixelIndex(400, 500, 9) == 31);
+
     ThermalFrame frame{};
     for (float& value : frame.pixels) value = 20;
     assert(hasValidTemperatures(frame));

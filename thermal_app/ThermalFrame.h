@@ -60,6 +60,16 @@ inline void summarizeTemperatures(ThermalFrame& frame) {
     frame.average = sum / ThermalFrame::pixelCount;
 }
 
+inline std::size_t displayedPixelIndex(int x, int y, int scale) {
+    const int column = x < 0 ? 0 : x / scale;
+    const int row = y < 0 ? 0 : y / scale;
+    const std::size_t sourceColumn = column < static_cast<int>(ThermalFrame::width)
+        ? column : ThermalFrame::width - 1;
+    const std::size_t displayRow = row < static_cast<int>(ThermalFrame::height)
+        ? row : ThermalFrame::height - 1;
+    return (ThermalFrame::height - 1 - displayRow) * ThermalFrame::width + sourceColumn;
+}
+
 inline int plotTemperature(float temperature, const ThermalFrame& frame) {
     const float span = frame.maximum - frame.minimum;
     if (span <= 0.001f) return 90;

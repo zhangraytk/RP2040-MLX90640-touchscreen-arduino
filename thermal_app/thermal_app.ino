@@ -99,6 +99,36 @@ static int mlx90640To_buffer[768];
 static ThermalFrame currentTemperature;
 static ThermalFrame displayTemperature;
 static bool temperaturePublished = false;
+
+enum class SensorStage : int {
+   Ready, Starting, NoAck, ReadCalibration, InvalidCalibration, SetRate,
+   ReadFrame, Ambient, Subpages, InvalidPixels
+};
+
+static std::atomic<int> sensorStatus{static_cast<int>(SensorStage::Starting)};
+static std::atomic<int> sensorDetail{0};
+
+static bool sensorFailure(SensorStage stage, int detail = 0) {
+   sensorDetail.store(detail, std::memory_order_relaxed);
+   sensorStatus.store(static_cast<int>(stage), std::memory_order_release);
+   return false;
+}
+
+static const char* sensorStageLabel(SensorStage stage) {
+   switch (stage) {
+      case SensorStage::Ready: return "OK";
+      case SensorStage::Starting: return "Starting";
+      case SensorStage::NoAck: return "I2C 0x33 no reply";
+      case SensorStage::ReadCalibration: return "EEPROM read";
+      case SensorStage::InvalidCalibration: return "EEPROM calibration";
+      case SensorStage::SetRate: return "Sensor refresh rate";
+      case SensorStage::ReadFrame: return "Sensor frame read";
+      case SensorStage::Ambient: return "Invalid ambient data";
+      case SensorStage::Subpages: return "Missing subpage mask";
+      case SensorStage::InvalidPixels: return "Invalid sensor pixels";
+   }
+   return "Unknown";
+}
 auto_init_mutex(temperatureMutex);
 
 static bool readTemperature(ThermalFrame& result) {
@@ -220,9 +250,7 @@ void draw_cross(int x, int y, int len){
 // 点测温功能
 void show_local_temp(int x, int y){
    draw_cross(x, y, 10);
-   const int row = constrain(23 - y / _SCALE, 0, 23);
-   const int column = constrain(x / _SCALE, 0, 31);
-   float temp_xy = displayTemperature.pixels[row * 32 + column];
+   const float temp_xy = displayTemperature.pixels[displayedPixelIndex(x, y, _SCALE)];
    int shift_x, shift_y;
    if (x<140){shift_x=10;} else {shift_x=-40;}
    if (y<120){shift_y=10;} else {shift_y=-10;}
@@ -301,48 +329,29 @@ uint16_t  dmaBuffer2[32 * _SCALE * lines]; // Toggle buffer for lines
 uint16_t* dmaBufferPtr = dmaBuffer1;
 bool dmaBufferSel = 0;
 // 在屏幕上绘制热力图
-void draw_heat_image(bool re_mapcolor=true){  
-   static int value;
-   static int now_y = 0;
+void draw_heat_image(bool = true) {
    tft.setRotation(SCREEN_ROTATION);
-   if(use_upsample){
-      tft.startWrite();
-      for(int y=0; y<24 * _SCALE; y++){ 
-         for(int x=0; x<32 * _SCALE; x++){
-            value = bio_linear_interpolation(x, y, mlx90640To_buffer);
-            getColour(value);
-            lineBuffer[x + now_y*32 * _SCALE] = tft.color565(R_colour, G_colour, B_colour);
-         }
-         now_y ++;
-         if(now_y==lines){
-            if (dmaBufferSel) dmaBufferPtr = dmaBuffer2;
-            else dmaBufferPtr = dmaBuffer1;
-            dmaBufferSel = !dmaBufferSel; // Toggle buffer selection
-            // tft.startWrite();
-            tft.pushImageDMA(0, y-now_y, 32*_SCALE, lines, lineBuffer, dmaBufferPtr);
-            // tft.endWrite();
-            now_y = 0;
-         }
-      }if(now_y!=0){
-         if (dmaBufferSel) dmaBufferPtr = dmaBuffer2;
-         else dmaBufferPtr = dmaBuffer1;
-         dmaBufferSel = !dmaBufferSel; // Toggle buffer selection
-         // tft.startWrite();
-         tft.pushImageDMA(0, 24*_SCALE-1-now_y, 32*_SCALE, now_y, lineBuffer, dmaBufferPtr);
-         // tft.endWrite();
-         now_y = 0;
+   tft.startWrite();
+   const bool interpolate = use_upsample;
+   const int width = 32 * _SCALE;
+   const int height = 24 * _SCALE;
+   int usedRows = 0;
+   for (int y = 0; y < height; ++y) {
+      for (int x = 0; x < width; ++x) {
+         const int value = interpolate ? bio_linear_interpolation(x, y, mlx90640To_buffer)
+            : mlx90640To_buffer[displayedPixelIndex(x, y, _SCALE)];
+         getColour(value);
+         lineBuffer[x + usedRows * width] = tft.color565(R_colour, G_colour, B_colour);
       }
-      tft.endWrite();
-   }else{
-      tft.setRotation(3);
-      for (int i = 0 ; i < 24 ; i++){
-      for (int j = 0; j < 32; j++){
-         // if (re_mapcolor) {mlx90640To_buffer[i*32 + j] = 180.0 * (mlx90640To_buffer[i*32 + j] - T_min) / (T_max - T_min);}
-         getColour(mlx90640To_buffer[i*32 + j]);
-         tft.fillRect(280 - j * _SCALE, (240 - _SCALE * 24) + i * _SCALE, _SCALE, _SCALE, tft.color565(R_colour, G_colour, B_colour));  
-      }
+      ++usedRows;
+      if (usedRows == lines || y == height - 1) {
+         dmaBufferPtr = dmaBufferSel ? dmaBuffer2 : dmaBuffer1;
+         dmaBufferSel = !dmaBufferSel;
+         tft.pushImageDMA(0, y + 1 - usedRows, width, usedRows, lineBuffer, dmaBufferPtr);
+         usedRows = 0;
       }
    }
+   tft.endWrite();
 }
 
 #endif
@@ -350,11 +359,14 @@ void draw_heat_image(bool re_mapcolor=true){
 static bool configureSensor() {
    Wire.setClock(400000);
    Wire.setTimeout(35, true);
-   if (!isConnected()) return false;
+   if (!isConnected()) return sensorFailure(SensorStage::NoAck);
    uint16_t calibration[832];
-   if (MLX90640_DumpEE(MLX90640_address, calibration) != 0
-         || MLX90640_ExtractParameters(calibration, &mlx90640) != 0) return false;
-   return MLX90640_SetRefreshRate(MLX90640_address, 0x05) == 0;
+   int result = MLX90640_DumpEE(MLX90640_address, calibration);
+   if (result != 0) return sensorFailure(SensorStage::ReadCalibration, result);
+   result = MLX90640_ExtractParameters(calibration, &mlx90640);
+   if (result != 0) return sensorFailure(SensorStage::InvalidCalibration, result);
+   result = MLX90640_SetRefreshRate(MLX90640_address, 0x05);
+   return result == 0 || sensorFailure(SensorStage::SetRate, result);
 }
 
 static bool captureTemperature(ThermalFrame& frame) {
@@ -363,17 +375,17 @@ static bool captureTemperature(ThermalFrame& frame) {
    for (int attempt = 0; attempt < 4 && subpages != 3; ++attempt) {
       uint16_t sensorFrame[834];
       const int page = MLX90640_GetFrameData(MLX90640_address, sensorFrame);
-      if (page < 0 || page > 1) return false;
+      if (page < 0 || page > 1) return sensorFailure(SensorStage::ReadFrame, page);
       const float ambient = MLX90640_GetTa(sensorFrame, &mlx90640);
-      if (!std::isfinite(ambient)) return false;
+      if (!std::isfinite(ambient)) return sensorFailure(SensorStage::Ambient);
       MLX90640_CalculateTo(sensorFrame, &mlx90640, 0.95f, ambient - TA_SHIFT, frame.pixels);
       subpages |= 1u << page;
    }
-   if (subpages != 3) return false;
+   if (subpages != 3) return sensorFailure(SensorStage::Subpages, subpages);
 
    repairCalibratedBadPixels(frame, mlx90640.brokenPixels);
    repairCalibratedBadPixels(frame, mlx90640.outlierPixels);
-   if (!hasValidTemperatures(frame)) return false;
+   if (!hasValidTemperatures(frame)) return sensorFailure(SensorStage::InvalidPixels);
 #if defined(KALMAN)
    for (size_t i = 0; i < ThermalFrame::pixelCount; ++i) {
       frame.pixels[i] = KalmanFilter(&kfpVar3Array[i], frame.pixels[i]);
@@ -381,6 +393,7 @@ static bool captureTemperature(ThermalFrame& frame) {
 #endif
    summarizeTemperatures(frame);
    frame.capturedAt = millis();
+   sensorStatus.store(static_cast<int>(SensorStage::Ready), std::memory_order_release);
    return true;
 }
 
@@ -480,8 +493,8 @@ void screen_setup(){
    tft.setRotation(SCREEN_ROTATION);
    tft.fillScreen(TFT_BLACK);
    // tft.fillScreen(TFT_GREEN);
-   test_points[0][0] = 120;
-   test_points[0][1] = 110;
+   test_points[0][0] = tft.width() / 2;
+   test_points[0][1] = (24 * _SCALE) / 2;
    tft.setTextSize(0);
    tft.setCursor(25, 220);
    tft.printf("max: %.2f  ", T_max);
@@ -509,6 +522,10 @@ void screen_loop(){
          tft.setTextColor(TFT_WHITE, TFT_BLACK);
          tft.setCursor(15, 110);
          tft.print("Waiting for thermal sensor");
+         const auto failure = static_cast<SensorStage>(sensorStatus.load(std::memory_order_acquire));
+         tft.setCursor(15, 126);
+         tft.printf("%-23s %3d", sensorStageLabel(failure),
+            sensorDetail.load(std::memory_order_relaxed));
          vTaskDelay(pdMS_TO_TICKS(20));
          return;
       }
@@ -527,10 +544,11 @@ void screen_loop(){
       vTaskDelay(pdMS_TO_TICKS(20));
       return;
    }
-   if (test_points[0][0]==0 && test_points[0][1]==0 ){}else{show_local_temp(test_points[0][0], test_points[0][1]);}
-   if (clear_local_temp==true) {draw_heat_image(false); clear_local_temp=false;}
-
+   if (clear_local_temp) {draw_heat_image(false); clear_local_temp=false;}
    tft.setRotation(SCREEN_ROTATION);
+   if (test_points[0][0] != 0 || test_points[0][1] != 0) {
+      show_local_temp(test_points[0][0], test_points[0][1]);
+   }
    tft.setTextColor(TFT_WHITE, TFT_BLACK); 
    tft.setTextSize(0);
    tft.setCursor(25, 220);
@@ -709,7 +727,7 @@ void setup(void)
       if( touch.tp.touching )
       {
          x= touch.tp.y;
-         y = 240 - touch.tp.x;
+         y = (TFT_WIDTH - 1) - touch.tp.x;
          if (touched==false){start_x = x;  start_y = y; diffy=0; diffx=0;}  // 下降沿
          if (millis() - touch_pushed_start_time >= TOUCH_LONG_PUSH_T){
             long_pushed = true;
